@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shavix_connecting_text">در حال اتصال از طریق تونل DNS…</string>
+    <string name="shavix_reconnecting_text">در حال خودترمیمی تونل…</string>
+    <string name="shavix_error_text">خطا</string>
+    <string name="shavix_stop">قطع اتصال</string>
+</resources>

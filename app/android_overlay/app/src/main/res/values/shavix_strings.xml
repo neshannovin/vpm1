@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shavix_connecting_text">Connecting through the DNS tunnel…</string>
+    <string name="shavix_reconnecting_text">Self-healing the tunnel…</string>
+    <string name="shavix_error_text">Error</string>
+    <string name="shavix_stop">Disconnect</string>
+</resources>
