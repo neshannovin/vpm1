@@ -1,0 +1,172 @@
+name: Shavix Build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: shavix-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_CHANNEL: stable
+
+jobs:
+  core:
+    name: Core tests (Go)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache-dependency-path: core/go.mod
+      - name: Resolve modules
+        run: go mod tidy
+      - name: Build everything
+        run: go build ./...
+      - name: Shavix tests (blocking)
+        run: go test -count=1 ./shavix/... ./internal/dnscache/... ./internal/fakedns/... ./internal/config/... ./internal/logger/...
+      - name: Full upstream suite
+        continue-on-error: true
+        run: go test -count=1 -timeout 25m ./...
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache-dependency-path: core/go.mod
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ env.FLUTTER_CHANNEL }}
+          cache: true
+      - name: Generate Flutter platform project
+        working-directory: app
+        run: |
+          flutter create --org app --project-name shavix --platforms android .
+          if grep -q "MyApp" test/widget_test.dart 2>/dev/null; then rm -f test/widget_test.dart; fi
+          python3 tool/patch_platforms.py
+          python3 tool/fetch_fonts.py
+      - name: Build Go core AAR (gomobile + tun2socks)
+        working-directory: core
+        run: |
+          go mod tidy
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          go get golang.org/x/mobile/bind@latest
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          echo "NDK: $ANDROID_NDK_HOME"
+          gomobile init
+          gomobile bind -v -target=android -androidapi 24 -javapkg=app.shavix.core \
+            -trimpath -ldflags="-s -w -X shavix-core/internal/version.BuildVersion=shavix-${GITHUB_REF_NAME}" \
+            -o ../app/android/app/libs/shavix.aar ./mobile
+          ls -la ../app/android/app/libs
+      - name: Flutter build
+        working-directory: app
+        run: |
+          flutter pub get
+          dart run flutter_launcher_icons || echo "icon generation skipped"
+          flutter test
+          flutter build apk --release --split-per-abi
+          flutter build apk --release
+      - name: Collect APKs
+        run: |
+          mkdir -p dist
+          cp app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk dist/Shavix-android-arm64-v8a.apk
+          cp app/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk dist/Shavix-android-armeabi-v7a.apk
+          cp app/build/app/outputs/flutter-apk/app-x86_64-release.apk dist/Shavix-android-x86_64.apk
+          cp app/build/app/outputs/flutter-apk/app-release.apk dist/Shavix-android-universal.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shavix-android
+          path: dist/*.apk
+
+  windows:
+    name: Windows x64
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache-dependency-path: core/go.mod
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ env.FLUTTER_CHANNEL }}
+          cache: true
+      - name: Build Go sidecar
+        working-directory: core
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          go mod tidy
+          go build -trimpath -ldflags "-s -w -H windowsgui -X shavix-core/internal/version.BuildVersion=shavix-${GITHUB_REF_NAME}" -o shavix-core.exe ./cmd/shavix-core
+      - name: Generate Flutter platform project
+        working-directory: app
+        shell: bash
+        run: |
+          flutter create --org app --project-name shavix --platforms windows .
+          if grep -q "MyApp" test/widget_test.dart 2>/dev/null; then rm -f test/widget_test.dart; fi
+          python tool/patch_platforms.py
+          python tool/fetch_fonts.py
+      - name: Flutter build
+        working-directory: app
+        shell: bash
+        run: |
+          flutter pub get
+          dart run flutter_launcher_icons || echo "icon generation skipped"
+          flutter build windows --release
+      - name: Package
+        shell: pwsh
+        run: |
+          $rel = "app/build/windows/x64/runner/Release"
+          Copy-Item core/shavix-core.exe $rel/
+          Copy-Item LICENSE $rel/LICENSE.txt
+          Copy-Item NOTICE.md $rel/NOTICE.md
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path "$rel/*" -DestinationPath dist/Shavix-windows-x64.zip -Force
+      - name: Installer (Inno Setup)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DSourceDir="$PWD\app\build\windows\x64\runner\Release" /DOutDir="$PWD\dist" installer\shavix.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shavix-windows
+          path: dist/*
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [core, android, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
